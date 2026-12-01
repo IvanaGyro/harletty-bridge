@@ -78,43 +78,74 @@ pub fn speakers(mask: u32) -> Vec<Speaker> {
         .collect()
 }
 
-/// 7.1.4, the layout rendered to virtually when the real one is too small.
-pub const SEVEN_ONE_FOUR: u32 = 0x63F | 0x1000 | 0x4000 | 0x8000 | 0x20000;
+/// 7.1: FL FR FC LFE BL BR SL SR.
+pub const SEVEN_ONE: u32 = 0x63F;
+
+/// 7.1.4: 7.1 with the four top speakers TFL TFR TBL TBR.
+pub const SEVEN_ONE_FOUR: u32 = SEVEN_ONE | 0x1000 | 0x4000 | 0x8000 | 0x20000;
+
+/// What a stereo or mono endpoint gets when `mf.yaml` names no layout for it.
+pub const DEFAULT_STEREO_ENDPOINT: u32 = SEVEN_ONE;
 
 /// What the engine renders for an output mask.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Plan {
-    /// The channels the output carries: the mask, or stereo when binaural.
+    /// The channels the output carries.
     pub output_mask: u32,
     /// The speaker layout the engine pans to.
     pub render_mask: u32,
     /// Render straight to two channels through an HRTF, bypassing the panner
-    /// (the engine's binaural stage). The engine will not start with fewer
-    /// than three speakers, so stereo (and mono) output gets a full layout
-    /// that only places the beds.
+    /// (the engine's binaural stage). Only on request ([`BINAURAL`]).
     pub binaural: bool,
 }
 
-/// How to render for `mask` (see [`Plan`]).
-pub fn plan(mask: u32) -> Plan {
-    let mask = effective_mask(mask);
-    if mask.count_ones() >= 3 {
-        Plan {
-            output_mask: mask,
-            render_mask: mask,
-            binaural: false,
-        }
-    } else {
-        Plan {
-            output_mask: STEREO,
-            render_mask: SEVEN_ONE_FOUR,
-            binaural: true,
+/// The engine's binaural stage: stereo out, from a full layout (the engine
+/// will not start with fewer than three speakers). Used for an endpoint of
+/// two speakers or fewer only when the engine configuration asks for it
+/// (`render.binaural.output_mode: binaural`).
+pub const BINAURAL: Plan = Plan {
+    output_mask: STEREO,
+    render_mask: SEVEN_ONE_FOUR,
+    binaural: true,
+};
+
+/// Whether `mask` is too small to pan to: two speakers or fewer.
+pub fn is_small(mask: u32) -> bool {
+    effective_mask(mask).count_ones() < 3
+}
+
+/// The layout a stereo or mono endpoint gets: `stereo_endpoint_mask` (from
+/// `mf.yaml`) when it is a layout of three speakers or more, else 7.1.
+pub fn stereo_endpoint_layout(stereo_endpoint_mask: Option<u32>) -> u32 {
+    match stereo_endpoint_mask {
+        None => DEFAULT_STEREO_ENDPOINT,
+        Some(asked) if !is_small(asked) => effective_mask(asked),
+        Some(asked) => {
+            log::warn!(
+                "stereo_endpoint_mask 0x{asked:X} has fewer than three speakers we place; \
+                 using 7.1 (0x{DEFAULT_STEREO_ENDPOINT:X})"
+            );
+            DEFAULT_STEREO_ENDPOINT
         }
     }
 }
 
-/// The engine configuration that switches on the binaural stage.
-pub const BINAURAL_CONFIG: &str = "render:\n  binaural:\n    output_mode: binaural\n";
+/// How to render for an endpoint of `mask` (see [`Plan`]). An endpoint of
+/// three speakers or more gets its own layout. A stereo or mono one gets the
+/// whole stream rendered to a full layout ([`stereo_endpoint_layout`]), which
+/// Windows downmixes: objects are never handed to Windows as objects.
+pub fn plan(mask: u32, stereo_endpoint_mask: Option<u32>) -> Plan {
+    let mask = if is_small(mask) {
+        stereo_endpoint_layout(stereo_endpoint_mask)
+    } else {
+        effective_mask(mask)
+    };
+    Plan {
+        output_mask: mask,
+        render_mask: mask,
+        binaural: false,
+    }
+}
 
 /// The channel labels of `mask`'s speakers, in output order.
 pub fn labels(mask: u32) -> Vec<RChannelLabel> {
@@ -164,8 +195,7 @@ mod tests {
     #[test]
     fn seven_one_four_matches_the_omniphony_layout() {
         // layouts/7.1.4.yaml, in mask order: FL FR C LFE BL BR SL SR TFL TFR TBL TBR
-        let mask = 0x63F | 0x1000 | 0x4000 | 0x8000 | 0x20000;
-        let labels: Vec<_> = speakers(mask).iter().map(|s| s.label).collect();
+        let labels: Vec<_> = speakers(SEVEN_ONE_FOUR).iter().map(|s| s.label).collect();
         assert_eq!(labels, [L, R, C, LFE, Lb, Rb, Ls, Rs, Tfl, Tfr, Tbl, Tbr]);
     }
 
@@ -177,27 +207,48 @@ mod tests {
     }
 
     #[test]
-    fn two_or_fewer_speakers_render_binaurally_from_a_full_layout() {
+    fn stereo_and_mono_endpoints_get_seven_one_by_default() {
+        let seven_one = Plan {
+            output_mask: SEVEN_ONE,
+            render_mask: SEVEN_ONE,
+            binaural: false,
+        };
+        assert_eq!(plan(0x3, None), seven_one);
+        assert_eq!(plan(0x4, None), seven_one); // mono
+        assert_eq!(plan(0, None), seven_one); // nothing we place
+    }
+
+    #[test]
+    fn stereo_endpoint_mask_picks_their_layout() {
+        for small in [0x3, 0x4] {
+            let p = plan(small, Some(SEVEN_ONE_FOUR));
+            assert_eq!(
+                (p.output_mask, p.render_mask),
+                (SEVEN_ONE_FOUR, SEVEN_ONE_FOUR)
+            );
+            assert!(!p.binaural);
+        }
+        // Fewer than three speakers we place: refused, 7.1 instead.
+        for invalid in [0x3, 0x4, 0, 0x10000] {
+            assert_eq!(plan(0x3, Some(invalid)).output_mask, SEVEN_ONE);
+        }
+    }
+
+    #[test]
+    fn larger_endpoints_keep_their_own_layout() {
+        for option in [None, Some(SEVEN_ONE_FOUR)] {
+            assert_eq!(plan(0x3F, option).output_mask, 0x3F); // 5.1
+            assert_eq!(plan(0x7, option).output_mask, 0x7); // three is enough for the panner
+        }
+    }
+
+    #[test]
+    fn binaural_is_stereo_out_of_a_full_layout() {
         assert_eq!(
-            plan(0x3),
-            Plan {
-                output_mask: STEREO,
-                render_mask: SEVEN_ONE_FOUR,
-                binaural: true
-            }
+            (BINAURAL.output_mask, BINAURAL.render_mask, BINAURAL.binaural),
+            (STEREO, SEVEN_ONE_FOUR, true)
         );
-        assert_eq!(plan(0x4).output_mask, STEREO); // mono output is given stereo
-        assert!(plan(0).binaural);
-        let five_one = plan(0x3F);
-        assert_eq!(
-            (
-                five_one.output_mask,
-                five_one.render_mask,
-                five_one.binaural
-            ),
-            (0x3F, 0x3F, false)
-        );
-        assert_eq!(plan(0x7).output_mask, 0x7); // three is enough for the panner
+        assert!(is_small(0x3) && is_small(0x4) && is_small(0) && !is_small(0x7));
     }
 
     #[test]

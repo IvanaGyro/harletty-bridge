@@ -12,3 +12,8 @@ render:
   # The presentation (substream) to decode, when a stream carries several; the
   # best one when absent.
   # presentation: 3
+  # On a stereo or mono device, render binaurally (headphone virtualisation by
+  # the engine) instead of 7.1 that Windows downmixes. Ignored on larger
+  # devices.
+  # binaural:
+  #   output_mode: binaural

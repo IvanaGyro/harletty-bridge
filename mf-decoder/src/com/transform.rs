@@ -278,7 +278,11 @@ impl IMFTransform_Impl for Decoder_Impl {
                     super::endpoint::speaker_mask().unwrap_or(layout::STEREO)
                 }
             };
-            let setup = super::paths::session_setup();
+            let stereo_endpoint_mask = state.config.stereo_endpoint_mask().unwrap_or_else(|e| {
+                log::warn!("mf.yaml: {e}; stereo endpoints get 7.1");
+                None
+            });
+            let setup = super::paths::session_setup(stereo_endpoint_mask);
             let session = Session::open(codec, rate, mask, &setup).map_err(|e| {
                 // Not an error to the player: it tries the next decoder.
                 log::error!("cannot start {}: {e}", codec.name);

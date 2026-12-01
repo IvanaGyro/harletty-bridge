@@ -134,6 +134,7 @@ fn setup(tag: &str) -> Setup {
     Setup {
         work_dir: std::env::temp_dir().join(format!("harletty-mf-{tag}-{}", std::process::id())),
         engine_config: None,
+        stereo_endpoint_mask: None,
     }
 }
 
@@ -162,6 +163,10 @@ fn peak(blocks: &[Block]) -> f32 {
 fn plays(name: &str, mask: u32, tag: &str) -> Option<Vec<Block>> {
     let stream = sample(name)?;
     let mut session = Session::open(truehd(), 48_000, mask, &setup(tag)).expect("open");
+    if mask == STEREO {
+        // A stereo endpoint gets the whole stream on 7.1 (plan, Phase 6 step 0).
+        assert_eq!((session.channels(), session.mask()), (8, 0x63F));
+    }
     let blocks = decode(&mut session, &stream, 4096);
     let seconds = frames(&blocks) as f64 / 48_000.0;
     eprintln!(
@@ -187,7 +192,7 @@ fn an_atmos_stream_renders_to_seven_one_four() {
 }
 
 #[test]
-fn an_atmos_stream_renders_binaurally_to_stereo() {
+fn an_atmos_stream_on_a_stereo_endpoint_renders_to_seven_one() {
     plays("atmos.thd", STEREO, "atmos-stereo");
 }
 
@@ -227,7 +232,7 @@ fn a_five_one_track_plays_through_its_whole_length_to_seven_one_four() {
 }
 
 #[test]
-fn a_five_one_track_renders_binaurally_to_stereo_on_the_timeline() {
+fn a_five_one_track_on_a_stereo_endpoint_renders_to_seven_one_on_the_timeline() {
     if let Some((packets, blocks)) = plays_mkv(STEREO, "ffvii-stereo") {
         // Output starts where the first packet does, and ends near the last.
         let first = packets[0].pts_hns;
@@ -381,4 +386,81 @@ fn soak_neither_memory_nor_handles_grow() {
             "memory trends upward: {early:.1} -> {late:.1} MiB"
         );
     }
+}
+
+// Phase 6 step 0: a stereo endpoint with `stereo_endpoint_mask` at 7.1.4.
+
+/// All of a render's samples, interleaved.
+fn samples(blocks: &[Block]) -> Vec<f32> {
+    blocks
+        .iter()
+        .flat_map(|b| b.samples.iter().copied())
+        .collect()
+}
+
+/// Per-channel peaks of an interleaved render of `channels` channels.
+fn channel_peaks(blocks: &[Block], channels: usize) -> Vec<f32> {
+    let mut peaks = vec![0f32; channels];
+    for frame in samples(blocks).chunks_exact(channels) {
+        for (p, v) in peaks.iter_mut().zip(frame) {
+            *p = p.max(v.abs());
+        }
+    }
+    peaks
+}
+
+/// `stream` decoded for a stereo endpoint, with `stereo_endpoint_mask` set.
+fn on_a_stereo_endpoint(stream: &[u8], option: Option<u32>, tag: &str) -> Vec<Block> {
+    let mut setup = setup(tag);
+    setup.stereo_endpoint_mask = option;
+    let mut session = Session::open(truehd(), 48_000, STEREO, &setup).expect("open");
+    decode(&mut session, stream, 4096)
+}
+
+#[test]
+fn a_five_one_track_leaves_the_tops_silent_at_seven_one_four() {
+    let Some(stream) = sample("ffvii.mkv") else {
+        return;
+    };
+    let stream: Vec<u8> = mkv_audio_packets(&stream)
+        .into_iter()
+        .flat_map(|p| p.data)
+        .collect();
+    let seven_one = on_a_stereo_endpoint(&stream, None, "ffvii-tops-71");
+    let seven_one_four = on_a_stereo_endpoint(&stream, Some(SEVEN_ONE_FOUR), "ffvii-tops-714");
+    eprintln!(
+        "ffvii.mkv at 7.1.4, channel peaks {:?}",
+        channel_peaks(&seven_one_four, 12)
+    );
+    let (a, b) = (samples(&seven_one), samples(&seven_one_four));
+    assert!(peak(&seven_one) > 1e-3, "silent output");
+    assert_eq!(
+        a.len() / 8,
+        b.len() / 12,
+        "the two renders differ in length"
+    );
+    for (frame8, frame12) in a.chunks_exact(8).zip(b.chunks_exact(12)) {
+        assert_eq!(
+            frame8,
+            &frame12[..8],
+            "the bed differs between 7.1 and 7.1.4"
+        );
+        assert_eq!(&frame12[8..], &[0.0; 4], "the top channels are not silent");
+    }
+}
+
+#[test]
+fn an_atmos_stream_puts_signal_in_the_tops_at_seven_one_four() {
+    let Some(stream) = sample("atmos.thd") else {
+        return;
+    };
+    let blocks = on_a_stereo_endpoint(&stream, Some(SEVEN_ONE_FOUR), "atmos-tops-714");
+    let peaks = channel_peaks(&blocks, 12);
+    eprintln!("atmos.thd at 7.1.4, channel peaks {peaks:?}");
+    // The sample's objects reach the tops only faintly (about -109 dBFS
+    // when this was written), but a stream without objects gives exactly 0.
+    assert!(
+        peaks[8..].iter().all(|&p| p > 0.0),
+        "a top channel is silent: {peaks:?}"
+    );
 }

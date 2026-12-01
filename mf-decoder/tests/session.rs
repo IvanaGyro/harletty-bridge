@@ -35,6 +35,7 @@ fn setup(tag: &str) -> Setup {
     Setup {
         work_dir: work,
         engine_config: None,
+        stereo_endpoint_mask: None,
     }
 }
 
@@ -314,4 +315,124 @@ fn a_config_that_does_not_parse_means_the_defaults_not_a_failure() {
         DTS,
     );
     assert_eq!(plain, broken);
+}
+
+// Phase 6 step 0: what a stereo or mono endpoint gets.
+
+const SEVEN_ONE: u32 = 0x63F;
+
+fn with_option(tag: &str, stereo_endpoint_mask: Option<u32>) -> Setup {
+    let mut setup = setup(tag);
+    setup.stereo_endpoint_mask = stereo_endpoint_mask;
+    setup
+}
+
+/// All of a stream's samples, interleaved.
+fn samples(blocks: &[Block]) -> Vec<f32> {
+    blocks
+        .iter()
+        .flat_map(|b| b.samples.iter().copied())
+        .collect()
+}
+
+#[test]
+fn a_stereo_or_mono_endpoint_gets_seven_one_or_seven_one_four_on_request() {
+    for endpoint in [STEREO, 0x4] {
+        for (option, channels, mask) in [
+            (None, 8, SEVEN_ONE),
+            (Some(SEVEN_ONE_FOUR), 12, SEVEN_ONE_FOUR),
+            (Some(STEREO), 8, SEVEN_ONE), // too small: refused, 7.1
+        ] {
+            let tag = format!("ep-{endpoint:X}-{option:?}");
+            let session =
+                Session::open(codec("eac3"), 48_000, endpoint, &with_option(&tag, option))
+                    .expect("open");
+            assert_eq!(
+                (session.channels(), session.mask()),
+                (channels, mask),
+                "endpoint 0x{endpoint:X}, stereo_endpoint_mask {option:?}"
+            );
+        }
+    }
+    // A 5.1 endpoint keeps its own layout, whatever the option says.
+    let five_one = Session::open(
+        codec("eac3"),
+        48_000,
+        0x3F,
+        &with_option("ep-51", Some(SEVEN_ONE_FOUR)),
+    )
+    .expect("open");
+    assert_eq!((five_one.channels(), five_one.mask()), (6, 0x3F));
+}
+
+/// At 7.1.4, a stream without objects must leave the four top channels exactly
+/// silent, and its other eight channels must be the 7.1 session's, sample for
+/// sample: the extra layout adds speakers, not a different render.
+fn tops_silent_and_the_rest_as_at_seven_one(seven_one: &[Block], seven_one_four: &[Block]) {
+    let (a, b) = (samples(seven_one), samples(seven_one_four));
+    assert!(!a.is_empty(), "no output");
+    assert_eq!(
+        a.len() / 8,
+        b.len() / 12,
+        "the two renders differ in length"
+    );
+    let mut top_peak = 0f32;
+    for (frame8, frame12) in a.chunks_exact(8).zip(b.chunks_exact(12)) {
+        assert_eq!(
+            frame8,
+            &frame12[..8],
+            "the bed differs between 7.1 and 7.1.4"
+        );
+        top_peak = frame12[8..].iter().fold(top_peak, |m, &v| m.max(v.abs()));
+    }
+    assert_eq!(top_peak, 0.0, "the top channels are not silent");
+}
+
+#[test]
+fn a_stream_without_objects_leaves_the_tops_silent_at_seven_one_four() {
+    let seven_one = decode(
+        &mut Session::open(codec("dts"), 48_000, STEREO, &with_option("dts-71", None)).unwrap(),
+        DTS,
+        4096,
+    );
+    let seven_one_four = decode(
+        &mut Session::open(
+            codec("dts"),
+            48_000,
+            STEREO,
+            &with_option("dts-714", Some(SEVEN_ONE_FOUR)),
+        )
+        .unwrap(),
+        DTS,
+        4096,
+    );
+    eprintln!(
+        "dts core: 7.1 peak {}, 7.1.4 peak {}",
+        peak(&seven_one),
+        peak(&seven_one_four)
+    );
+    assert!(peak(&seven_one) > 1e-3, "silent output");
+    tops_silent_and_the_rest_as_at_seven_one(&seven_one, &seven_one_four);
+}
+
+#[test]
+fn binaural_only_when_the_engine_configuration_asks_for_it() {
+    let asked = configured(
+        "eac3",
+        STEREO,
+        "render:\n  binaural:\n    output_mode: binaural\n",
+        "bin-asked",
+    );
+    assert_eq!((asked.channels(), asked.mask()), (2, STEREO));
+    let mut asked = asked;
+    let blocks = render(&mut asked, EAC3);
+    assert!(peak(&blocks) > 1e-3, "silent binaural output");
+    // Another engine setting alone does not switch it on.
+    let other = configured(
+        "eac3",
+        STEREO,
+        "render:\n  drc_mode: Off\n",
+        "bin-not-asked",
+    );
+    assert_eq!((other.channels(), other.mask()), (8, SEVEN_ONE));
 }
