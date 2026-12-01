@@ -33,6 +33,13 @@
 //! Audio track: `--audio-track N` (0-based, in the file's order) plays that
 //! track instead of the default one; the tracks are listed when it is used.
 //!
+//! Spatial Sound: `mf-player-probe FILE --spatial --start S --for N` decodes
+//! the passage with harletty's Dolby decoder without rendering it, and plays
+//! its objects through Windows Spatial Sound (`ISpatialAudioClient`), which
+//! renders them with the spatial format set in Windows (Windows Sonic or Dolby
+//! Atmos for Headphones; it refuses with spatial sound off). With `--measure`
+//! it reports the loopback level as below.
+//!
 //! Level: `mf-player-probe FILE --start S --for N --measure` also records a
 //! WASAPI loopback of the default render endpoint while it plays and prints
 //! `loopback: total X dBFS ...`, the level (RMS of the 100 ms blocks above
@@ -56,6 +63,10 @@ fn main() {
 
 #[cfg(windows)]
 mod loopback;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod objects;
+#[cfg(windows)]
+mod spatial;
 
 #[cfg(windows)]
 mod windows_main {
@@ -237,7 +248,30 @@ mod windows_main {
             number("--seek-every", 20).max(1),
             number("--report-every", 30).max(1),
         );
+        let spatial = args.iter().any(|a| a == "--spatial");
         match args.first().filter(|a| !a.starts_with("--")) {
+            Some(file) if spatial => {
+                println!("\n== 3. Windows Spatial Sound ({file}) ==");
+                let (start, seconds) = (start_at.unwrap_or(0), play_for.unwrap_or(10));
+                match crate::spatial::decode(file, start, seconds) {
+                    Ok(decoded) => {
+                        println!(
+                            "  decoded '{}': {:.1} s from {start} s, beds {:?}, {} objects",
+                            decoded.label,
+                            decoded.frames as f64 / decoded.rate.max(1) as f64,
+                            decoded.beds(),
+                            decoded.object_ids().len()
+                        );
+                        let capture = measure.then(crate::loopback::Capture::start);
+                        match crate::spatial::play(&decoded) {
+                            Ok(report) => println!("{report}"),
+                            Err(e) => println!("spatial: failed: {e}"),
+                        }
+                        report_loopback(capture);
+                    }
+                    Err(e) => println!("spatial: failed: {e}"),
+                }
+            }
             Some(file) => {
                 println!("\n== 3. MediaPlayer ({file}) ==");
                 play(
@@ -583,6 +617,12 @@ mod windows_main {
             let (mib, handles) = resources();
             println!("  end: working set {mib:.1} MiB, handles {handles}");
         }
+        report_loopback(capture);
+        Ok(())
+    }
+
+    /// The loopback level `--measure` recorded, as the script reads it.
+    fn report_loopback(capture: Option<crate::loopback::Capture>) {
         if let Some(capture) = capture {
             match capture.finish() {
                 Ok(r) => println!(
@@ -600,6 +640,5 @@ mod windows_main {
                 Err(e) => println!("loopback: failed: {e}"),
             }
         }
-        Ok(())
     }
 }

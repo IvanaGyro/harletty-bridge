@@ -11,6 +11,14 @@ publish = false
 name = "mf-player-probe"
 path = "src/main.rs"
 
+[dependencies]
+# --spatial: harletty's Dolby decoder, used through its bridge interface to get
+# the objects and their positions without rendering them.
+abi_stable = "0.11"
+bridge-common = { version = "0.9.0", path = "../../bridge-common" }
+bridge-family-dolby = { version = "0.9.0", path = "../../bridge-family-dolby" }
+bridge_api = { version = "0.6.0", path = "../../../Omniphony/omniphony-renderer/bridge_api" }
+
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
     "Foundation",
