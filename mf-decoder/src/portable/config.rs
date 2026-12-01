@@ -23,6 +23,9 @@ enum Mask {
 pub struct MfConfig {
     /// Overrides the default audio endpoint's speaker mask.
     speaker_mask: Option<Mask>,
+    /// The layout a stereo or mono endpoint gets (`layout::plan`); 7.1 when
+    /// absent. Ignored for endpoints of three speakers or more.
+    stereo_endpoint_mask: Option<Mask>,
     /// The codecs to register, by `option` name (`truehd`, `dts`, `eac3`,
     /// `ac3`); the codec table's defaults when absent.
     pub codecs: Option<Vec<String>>,
@@ -41,23 +44,12 @@ impl MfConfig {
 
     /// The speaker mask override, if the file has one.
     pub fn speaker_mask(&self) -> Result<Option<u32>, String> {
-        match &self.speaker_mask {
-            None => Ok(None),
-            Some(Mask::Number(n)) => Ok(Some(*n)),
-            Some(Mask::Text(text)) => {
-                let digits = text.trim();
-                let parsed = match digits
-                    .strip_prefix("0x")
-                    .or_else(|| digits.strip_prefix("0X"))
-                {
-                    Some(hex) => u32::from_str_radix(hex, 16),
-                    None => digits.parse(),
-                };
-                parsed
-                    .map(Some)
-                    .map_err(|_| format!("speaker_mask {text:?} is not a number"))
-            }
-        }
+        parse_mask("speaker_mask", self.speaker_mask.as_ref())
+    }
+
+    /// The layout for stereo and mono endpoints, if the file names one.
+    pub fn stereo_endpoint_mask(&self) -> Result<Option<u32>, String> {
+        parse_mask("stereo_endpoint_mask", self.stereo_endpoint_mask.as_ref())
     }
 
     /// Whether `codec` is switched on.
@@ -74,6 +66,9 @@ impl MfConfig {
     fn overlay(mut self, other: MfConfig) -> Self {
         if other.speaker_mask.is_some() {
             self.speaker_mask = other.speaker_mask;
+        }
+        if other.stereo_endpoint_mask.is_some() {
+            self.stereo_endpoint_mask = other.stereo_endpoint_mask;
         }
         if other.codecs.is_some() {
             self.codecs = other.codecs;
@@ -106,6 +101,27 @@ impl MfConfig {
     }
 }
 
+/// A mask as written: a number or `0x…` text.
+fn parse_mask(key: &str, mask: Option<&Mask>) -> Result<Option<u32>, String> {
+    match mask {
+        None => Ok(None),
+        Some(Mask::Number(n)) => Ok(Some(*n)),
+        Some(Mask::Text(text)) => {
+            let digits = text.trim();
+            let parsed = match digits
+                .strip_prefix("0x")
+                .or_else(|| digits.strip_prefix("0X"))
+            {
+                Some(hex) => u32::from_str_radix(hex, 16),
+                None => digits.parse(),
+            };
+            parsed
+                .map(Some)
+                .map_err(|_| format!("{key} {text:?} is not a number"))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -131,6 +147,23 @@ mod tests {
         assert_eq!(mask("speaker_mask: \"0x3\"").unwrap(), Some(3));
         assert_eq!(mask("log_level: warn").unwrap(), None);
         assert!(mask("speaker_mask: lots").is_err());
+    }
+
+    #[test]
+    fn the_stereo_endpoint_mask_is_a_number_or_hex_text() {
+        let mask = |text: &str| MfConfig::parse(text).unwrap().stereo_endpoint_mask();
+        assert_eq!(
+            mask("stereo_endpoint_mask: 0x2D63F").unwrap(),
+            Some(0x2D63F)
+        );
+        assert_eq!(mask("stereo_endpoint_mask: 1599").unwrap(), Some(0x63F));
+        assert_eq!(
+            mask("stereo_endpoint_mask: \"0x63f\"").unwrap(),
+            Some(0x63F)
+        );
+        assert_eq!(mask("speaker_mask: 3").unwrap(), None);
+        let err = mask("stereo_endpoint_mask: heights").unwrap_err();
+        assert!(err.starts_with("stereo_endpoint_mask"), "{err}");
     }
 
     #[test]
@@ -160,10 +193,27 @@ mod tests {
         std::fs::create_dir_all(&dll).unwrap();
         std::fs::create_dir_all(&user).unwrap();
         std::fs::write(dll.join(FILE_NAME), "log_level: info\nspeaker_mask: 3\n").unwrap();
-        std::fs::write(user.join(FILE_NAME), "log_level: trace\n").unwrap();
+        std::fs::write(
+            user.join(FILE_NAME),
+            "log_level: trace\nstereo_endpoint_mask: 0x2D63F\n",
+        )
+        .unwrap();
         let config = MfConfig::load(&[&dll, &user]);
         assert_eq!(config.log_level.as_deref(), Some("trace"));
         assert_eq!(config.speaker_mask().unwrap(), Some(3));
+        assert_eq!(config.stereo_endpoint_mask().unwrap(), Some(0x2D63F));
+        // The user's file wins over the installed one, key by key.
+        std::fs::write(
+            dll.join(FILE_NAME),
+            "log_level: info\nspeaker_mask: 3\nstereo_endpoint_mask: 0x63F\n",
+        )
+        .unwrap();
+        assert_eq!(
+            MfConfig::load(&[&dll, &user])
+                .stereo_endpoint_mask()
+                .unwrap(),
+            Some(0x2D63F)
+        );
         // A file that does not parse changes nothing.
         std::fs::write(user.join(FILE_NAME), "log_level: [\n").unwrap();
         assert_eq!(
