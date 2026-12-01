@@ -9,7 +9,9 @@
 use std::path::{Path, PathBuf};
 
 use harletty_mf::portable::codecs::{CODECS, Codec};
-use harletty_mf::portable::session::{Block, Session, Setup};
+use harletty_mf::portable::session::{self, Block, Session, Setup};
+
+mod built;
 
 const EAC3: &[u8] = include_bytes!("../../harletty/tests/fixtures/joc_atmos_1s.eac3");
 const DTS: &[u8] = include_bytes!("../../harletty/tests/fixtures/dts_core_tone_10f.dts");
@@ -22,12 +24,11 @@ fn codec(option: &str) -> &'static Codec {
     CODECS.iter().find(|c| c.option == option).unwrap()
 }
 
-fn bridge_dir() -> PathBuf {
-    std::env::current_exe()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .to_path_buf()
+/// The folder holding `codec`'s bridge library, built because the plugin
+/// crates are dev-dependencies (see `built`).
+fn bridge_dir(codec: &Codec) -> PathBuf {
+    let file = session::bridge_file_name(codec.bridge);
+    built::dir_of(&file).unwrap_or_else(|| panic!("{file} was not built"))
 }
 
 fn setup(tag: &str) -> Setup {
@@ -140,7 +141,7 @@ fn linked_in_decoders_equal_the_bridge_dlls() {
         let codec = codec(option);
         let mut linked = Session::open(codec, 48_000, mask, &setup("linked")).expect("linked");
         let mut reference =
-            Session::open_reference(codec, 48_000, mask, &setup("ref"), &bridge_dir())
+            Session::open_reference(codec, 48_000, mask, &setup("ref"), &bridge_dir(codec))
                 .expect("reference");
         let (a, b) = (
             decode(&mut linked, stream, 4 * 1024),
