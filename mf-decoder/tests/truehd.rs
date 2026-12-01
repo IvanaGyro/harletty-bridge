@@ -11,10 +11,12 @@
 //! needs no download; CI also sets `HARLETTY_MF_REQUIRE_TRUEHD=1`, which makes
 //! a missing file a failure.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use harletty_mf::portable::codecs::{CODECS, Codec};
 use harletty_mf::portable::session::{Block, Session, Setup};
+
+mod built;
 
 const STEREO: u32 = 0x3;
 /// 7.1.4: FL FR C LFE BL BR SL SR TFL TFR TBL TBR.
@@ -246,8 +248,8 @@ fn a_five_one_track_renders_binaurally_to_stereo_on_the_timeline() {
 
 #[test]
 fn the_linked_in_decoder_equals_the_bridge_dll_on_real_truehd() {
-    let exe = std::env::current_exe().unwrap();
-    let bridges: &Path = exe.parent().unwrap();
+    let file = harletty_mf::portable::session::bridge_file_name(truehd().bridge);
+    let bridges = built::dir_of(&file).unwrap_or_else(|| panic!("{file} was not built"));
     for name in ["atmos.thd", "ffvii.mkv"] {
         let Some(mut stream) = sample(name) else {
             return;
@@ -261,7 +263,7 @@ fn the_linked_in_decoder_equals_the_bridge_dll_on_real_truehd() {
         }
         let mut linked = Session::open(truehd(), 48_000, STEREO, &setup("eq-a")).unwrap();
         let mut reference =
-            Session::open_reference(truehd(), 48_000, STEREO, &setup("eq-b"), bridges).unwrap();
+            Session::open_reference(truehd(), 48_000, STEREO, &setup("eq-b"), &bridges).unwrap();
         assert_eq!(
             decode(&mut linked, &stream, 4096),
             decode(&mut reference, &stream, 4096),

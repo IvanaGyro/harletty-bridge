@@ -4,6 +4,8 @@
 //! `HARLETTY_MF_REGISTRY_TEST=1`.
 #![cfg(windows)]
 
+mod built;
+
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -14,13 +16,10 @@ use windows::core::GUID;
 use harletty_mf::com::CLSID_DECODER;
 use harletty_mf::portable::codecs::CODECS;
 
-/// `target/<profile>/harletty_mf.dll`, next to `deps/` where tests run.
+/// The decoder DLL `cargo build` made (see `built`).
 fn built_dll() -> PathBuf {
-    let exe = std::env::current_exe().unwrap();
-    exe.parent()
-        .unwrap()
-        .parent()
-        .unwrap()
+    built::dir_of("harletty_mf.dll")
+        .unwrap_or_default()
         .join("harletty_mf.dll")
 }
 
