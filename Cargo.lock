@@ -890,6 +890,10 @@ dependencies = [
 name = "harletty-mf-player-probe"
 version = "0.0.0"
 dependencies = [
+ "abi_stable",
+ "bridge-common",
+ "bridge-family-dolby",
+ "bridge_api",
  "windows 0.62.2",
 ]
 
