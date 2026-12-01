@@ -27,7 +27,25 @@ if [[ ! -f "$prefix/.built-$OPUS_VERSION" ]]; then
   rm -rf "$work"
   mkdir -p "$work"
   tarball="$work/opus-$OPUS_VERSION.tar.gz"
-  curl -sSfL -o "$tarball" "https://downloads.xiph.org/releases/opus/opus-$OPUS_VERSION.tar.gz"
+  url="https://downloads.xiph.org/releases/opus/opus-$OPUS_VERSION.tar.gz"
+  curl_opts=(-sSfL --connect-timeout 30 --max-time 300)
+  # Windows' curl (Schannel) fails outright when it cannot reach a certificate
+  # revocation server, which happens on CI runners: check revocation when the
+  # server answers. The sha256 below pins the file whatever the transport.
+  if curl -V | grep -qi schannel; then
+    curl_opts+=(--ssl-revoke-best-effort)
+  fi
+  for attempt in 1 2 3 4 5; do
+    if curl "${curl_opts[@]}" -o "$tarball" "$url"; then
+      break
+    fi
+    if ((attempt == 5)); then
+      echo "opus-$OPUS_VERSION.tar.gz: download failed $attempt times" >&2
+      exit 1
+    fi
+    echo "opus-$OPUS_VERSION.tar.gz: attempt $attempt failed, retrying" >&2
+    sleep $((attempt * 10))
+  done
   actual="$( (sha256sum "$tarball" 2>/dev/null || shasum -a 256 "$tarball") | cut -d' ' -f1)"
   if [[ "$actual" != "$OPUS_SHA256" ]]; then
     echo "opus-$OPUS_VERSION.tar.gz: sha256 $actual, expected $OPUS_SHA256" >&2

@@ -33,6 +33,9 @@ pub struct Setup {
     /// An engine configuration (Omniphony's `config.yaml` schema), if any.
     /// `None` keeps the engine's defaults and reads no file.
     pub engine_config: Option<PathBuf>,
+    /// The layout a stereo or mono endpoint gets (`mf.yaml`'s
+    /// `stereo_endpoint_mask`); 7.1 when `None` (`layout::plan`).
+    pub stereo_endpoint_mask: Option<u32>,
 }
 
 /// The file name of a family's bridge library on this platform: what the
@@ -56,6 +59,8 @@ pub struct Session {
     channels: u32,
     clock: OutputClock,
     rate_warned: bool,
+    /// The presentation last logged: the bridge's label and the bed's labels.
+    presentation: Option<(String, Vec<bridge_api::RChannelLabel>)>,
 }
 
 impl std::fmt::Debug for Session {
@@ -79,55 +84,19 @@ fn write_layout(dir: &Path, mask: u32) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-/// The engine configuration that binauralises, written to `dir`.
-fn write_binaural_config(dir: &Path) -> Result<PathBuf, String> {
-    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let path = dir.join("engine-binaural.yaml");
-    if std::fs::read_to_string(&path).ok().as_deref() != Some(layout::BINAURAL_CONFIG) {
-        std::fs::write(&path, layout::BINAURAL_CONFIG)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-    }
-    Ok(path)
-}
-
-/// The user's engine configuration with binaural output switched on, written
-/// to `dir`: the output is too small to pan to (`layout::plan`), so whatever
-/// else the user configured, the engine must binauralise or the session cannot
-/// open. A file that does not parse is left to the engine, which falls back to
-/// its defaults (and says so in the log): binaural alone.
-fn write_binaural_over(user: &Path, dir: &Path) -> Result<PathBuf, String> {
-    use serde_yaml_ng::{Mapping, Value};
-    let mut root = std::fs::read_to_string(user)
+/// Whether the engine configuration at `path` asks for binaural output
+/// (`render.binaural.output_mode: binaural`). A file that cannot be read or
+/// does not parse asks for nothing.
+fn asks_binaural(path: &Path) -> bool {
+    let Some(root) = std::fs::read_to_string(path)
         .ok()
-        .and_then(|text| serde_yaml_ng::from_str::<Value>(&text).ok())
-        .filter(Value::is_mapping)
-        .unwrap_or_else(|| Value::Mapping(Mapping::new()));
-    fn section(parent: &mut Value, key: &str) -> Value {
-        let map = parent.as_mapping_mut().expect("a mapping");
-        map.remove(key)
-            .filter(Value::is_mapping)
-            .unwrap_or_else(|| Value::Mapping(Mapping::new()))
-    }
-    let mut render = section(&mut root, "render");
-    let mut binaural = section(&mut render, "binaural");
-    binaural
-        .as_mapping_mut()
-        .expect("a mapping")
-        .insert("output_mode".into(), "binaural".into());
-    render
-        .as_mapping_mut()
-        .expect("a mapping")
-        .insert("binaural".into(), binaural);
-    root.as_mapping_mut()
-        .expect("a mapping")
-        .insert("render".into(), render);
-    let yaml = serde_yaml_ng::to_string(&root).map_err(|e| e.to_string())?;
-    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let path = dir.join("engine-binaural-user.yaml");
-    if std::fs::read_to_string(&path).ok().as_deref() != Some(yaml.as_str()) {
-        std::fs::write(&path, yaml).map_err(|e| format!("{}: {e}", path.display()))?;
-    }
-    Ok(path)
+        .and_then(|text| serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&text).ok())
+    else {
+        return false;
+    };
+    root["render"]["binaural"]["output_mode"]
+        .as_str()
+        .is_some_and(|mode| mode.eq_ignore_ascii_case("binaural"))
 }
 
 impl Session {
@@ -179,27 +148,22 @@ impl Session {
         setup: &Setup,
         make_engine: impl FnOnce(Option<&Path>, &Path) -> Result<Engine, String>,
     ) -> Result<Self, String> {
-        let plan = layout::plan(mask);
-        let layout_path = write_layout(&setup.work_dir, plan.render_mask)?;
-        // A configuration of the user's own is theirs, but binaural output is
-        // not the user's to switch off when the output is too small to pan to.
-        let engine_config = match (&setup.engine_config, plan.binaural) {
-            (Some(path), true) => {
-                log::info!(
-                    "the output has two speakers or fewer: rendering binaurally, whatever \
-                     'render.binaural.output_mode' says in {}",
-                    path.display()
-                );
-                Some(write_binaural_over(path, &setup.work_dir)?)
-            }
-            (Some(path), false) => Some(path.clone()),
-            (None, true) => Some(write_binaural_config(&setup.work_dir)?),
-            (None, false) => None,
+        // A stereo or mono endpoint gets the whole stream on a full layout,
+        // which Windows downmixes, unless the engine configuration asks for
+        // the binaural stage.
+        let binaural =
+            layout::is_small(mask) && setup.engine_config.as_deref().is_some_and(asks_binaural);
+        let plan = if binaural {
+            layout::BINAURAL
+        } else {
+            layout::plan(mask, setup.stereo_endpoint_mask)
         };
+        let layout_path = write_layout(&setup.work_dir, plan.render_mask)?;
+        let engine_config = setup.engine_config.clone();
         let started = std::time::Instant::now();
         let engine = make_engine(engine_config.as_deref(), &layout_path)?;
         log::info!(
-            "engine for {} ready in {:.0?} ({}, output mask 0x{:X})",
+            "engine for {} ready in {:.0?} ({}, endpoint mask 0x{mask:X}, output mask 0x{:X})",
             codec.name,
             started.elapsed(),
             if plan.binaural {
@@ -228,6 +192,7 @@ impl Session {
             channels,
             clock: OutputClock::new(rate),
             rate_warned: false,
+            presentation: None,
         })
     }
 
@@ -260,7 +225,42 @@ impl Session {
             .engine
             .process(data, RInputTransport::Raw, 0)
             .map_err(|e| format!("{e:#}"))?;
+        self.log_presentation();
         self.blocks(chunks)
+    }
+
+    /// Log what the stream presents once the engine knows it, and again
+    /// whenever it changes: the bridge's name for it (`Dolby TrueHD + Dolby
+    /// Atmos`, …), the bed's channels and the object count, with the output
+    /// mask it is rendered to.
+    fn log_presentation(&mut self) {
+        let label = self.engine.source_label();
+        let beds = self.engine.bed_labels();
+        if label.is_empty() && beds.is_empty() {
+            return;
+        }
+        let now = (label.to_string(), beds.to_vec());
+        if self.presentation.as_ref() == Some(&now) {
+            return;
+        }
+        log::info!(
+            "presentation: {} | bed {:?} | {} objects | rendered to output mask 0x{:X}",
+            if now.0.is_empty() {
+                "(unnamed)"
+            } else {
+                &now.0
+            },
+            now.1,
+            self.engine.object_count(),
+            self.mask
+        );
+        self.presentation = Some(now);
+    }
+
+    /// The bridge's name for the presentation last decoded, empty before the
+    /// stream declares one.
+    pub fn presentation_label(&self) -> &str {
+        self.engine.source_label()
     }
 
     /// End of stream: whatever the engine still holds.

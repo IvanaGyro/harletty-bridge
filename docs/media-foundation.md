@@ -4,7 +4,8 @@
 Foundation) can pick for **Dolby TrueHD** (including Atmos), **DTS, DTS-HD and
 DTS:X**, and optionally **E-AC-3 and AC-3**. A player that plays through Media
 Foundation then plays those tracks like any other: the decoder turns them into
-PCM for your speakers, or for headphones when the output is stereo.
+PCM for your speakers. Headphones and other stereo devices get the whole
+mix rendered to 7.1, and Windows folds it down to two channels.
 
 It is the decoders of this repository and the rendering engine of
 [Omniphony](https://github.com/mgth/Omniphony) in one DLL. It needs no bridge
@@ -110,9 +111,21 @@ a file starts, so a 5.1 setup gets 5.1 and a 7.1 setup gets 7.1. Notes:
   the middle of a file, it takes effect on the next file.
 - If Windows reports the wrong speakers, set `speaker_mask` in `mf.yaml`
   (`0x3F` is 5.1, `0x63F` is 7.1, in Windows' speaker masks).
-- **Stereo (or mono) output is rendered as binaural, for headphones.** This is
-  forced when the device has two speakers or fewer, because the speaker
-  renderer needs at least three; your `mf-config.yaml` cannot turn it off.
+- **Stereo (or mono) devices, headphones included, get the whole stream
+  rendered to 7.1**, bed and objects together, and Windows downmixes it to
+  your device. Set `stereo_endpoint_mask: 0x2D63F` in `mf.yaml` to render to
+  7.1.4 (7.1 plus four height speakers) instead; Windows downmixes that too.
+  Streams without objects leave the four height channels silent.
+- **Objects are never handed to Windows as objects.** A decoder inside
+  someone else's player can only output channels, so Windows Sonic and Dolby
+  Atmos for Headphones see a 7.1 or 7.1.4 channel stream, not an object
+  stream.
+- **Binaural rendering is an option.** For a stereo or mono device, set
+  `render.binaural.output_mode: binaural` in `mf-config.yaml` to have the
+  engine render binaurally to two channels itself, instead of Windows'
+  downmix.
+- The decoder's log names the presentation it decodes (for example `Dolby
+  TrueHD + Dolby Atmos`) and the speaker mask it renders to.
 
 ## Logs
 

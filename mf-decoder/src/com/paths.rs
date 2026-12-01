@@ -62,11 +62,13 @@ pub fn engine_config() -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
-/// Where a session puts its files and what configures its engine.
-pub fn session_setup() -> crate::portable::session::Setup {
+/// Where a session puts its files and what configures its engine;
+/// `stereo_endpoint_mask` comes from `mf.yaml`.
+pub fn session_setup(stereo_endpoint_mask: Option<u32>) -> crate::portable::session::Setup {
     let work_dir = user_dir().unwrap_or_else(|| std::env::temp_dir().join("harletty-mf"));
     crate::portable::session::Setup {
         work_dir,
         engine_config: engine_config(),
+        stereo_endpoint_mask,
     }
 }
