@@ -67,8 +67,12 @@ function Set-Condition([string]$name, [double]$gain) {
 
 function Invoke-Probe([int]$passage, [switch]$Measure) {
     Remove-Item $log -ErrorAction SilentlyContinue
-    $extra = if ($Measure) { @('--measure') } else { @() }
-    $out = & $Probe $File --start $passage --for $Seconds @extra 2>&1
+    # Built up, not returned from an `if`: a one-element array returned from
+    # an `if` comes back as a plain string, and splatting that passes nothing.
+    $probeArgs = [System.Collections.Generic.List[string]]::new()
+    $probeArgs.AddRange([string[]]@($File, '--start', "$passage", '--for', "$Seconds"))
+    if ($Measure) { $probeArgs.Add('--measure') }
+    $out = & $Probe $probeArgs.ToArray() 2>&1
     Start-Sleep -Milliseconds 500
     return ($out | Out-String)
 }
@@ -77,6 +81,12 @@ function Get-Level([string]$name, [double]$gain, [int]$passage) {
     Set-Condition $name $gain
     $out = Invoke-Probe $passage -Measure
     if ($out -match 'MediaFailed') { throw "The probe could not play the file:`n$out" }
+    if ($out -match 'position after \d+ s: (\d+(\.\d+)?)s' -and [double]::Parse($Matches[1], [Globalization.CultureInfo]::InvariantCulture) -lt $passage) {
+        throw "The file ended at $($Matches[1]) s, before the passage at $passage s. Use a longer file, or other -Passages."
+    }
+    if ((Get-Played).Channels -eq 0) {
+        throw "The decoder log shows no harletty output: harletty did not decode this file. Use a TrueHD Atmos file (E-AC-3 / DD+ is decoded by Windows' own decoder)."
+    }
     if ($out -match 'loopback: total (-?\d+(\.\d+)?) dBFS.*?(\d+) of (\d+) blocks above') {
         if ([int]$Matches[3] -eq 0) { throw "The capture heard no sound (0 usable blocks):`n$out" }
         return [double]::Parse($Matches[1], [Globalization.CultureInfo]::InvariantCulture)
